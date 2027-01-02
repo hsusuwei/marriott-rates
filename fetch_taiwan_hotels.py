@@ -39,11 +39,11 @@ def compute_retry_delay(err: Exception, attempt: int, base_wait: float) -> float
         retry_after = err.headers.get("Retry-After") if err.headers else None
         if retry_after:
             try:
-                return min(float(retry_after), 45.0) + random.uniform(0.5, 1.5)
+                return min(max(float(retry_after), 20.0), 90.0) + random.uniform(1.0, 3.0)
             except ValueError:
                 pass
-        return min(4.0 * (2**attempt), 35.0) + random.uniform(0.5, 1.5)
-    return base_wait * (attempt + 1) + random.uniform(0.2, 0.8)
+        return min(25.0 * (attempt + 1), 90.0) + random.uniform(1.0, 3.0)
+    return base_wait * (attempt + 1) + random.uniform(0.5, 1.5)
 
 
 def get_taiwan_marriott_list(old_tw_cache: dict | None = None) -> list[dict]:
@@ -96,9 +96,9 @@ def get_taiwan_marriott_list(old_tw_cache: dict | None = None) -> list[dict]:
 
 def fetch_single_hotel(
     hotel: dict,
-    max_attempts: int = 4,
+    max_attempts: int = 5,
     timeout: int = 30,
-    backoff_base: float = 1.5,
+    backoff_base: float = 2.0,
 ) -> tuple[str, dict]:
     code = hotel["code"]
     name = hotel["name"]
@@ -107,7 +107,7 @@ def fetch_single_hotel(
         + urllib.parse.urlencode({"hotelcode": code, "hotelname": name})
     )
     for attempt in range(max_attempts):
-        time.sleep(random.uniform(0.25, 0.6))
+        time.sleep(random.uniform(2.5, 4.0))
         try:
             req = urllib.request.Request(url, headers=HEADERS)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -160,12 +160,12 @@ def main() -> None:
             print(f"⚠️ 讀取台灣舊快取失敗，將重新建立：{e}")
 
     tw_hotels = get_taiwan_marriott_list(old_tw_cache)
-    print(f"📋 共找到 {len(tw_hotels)} 家台灣萬豪集團飯店，開始防限流穩健抓取 (workers=3)...")
+    print(f"📋 共找到 {len(tw_hotels)} 家台灣萬豪集團飯店，開始防限流單線程慢速抓取 (workers=1, 間隔 2.5~4.0s)...")
 
     tw_data = {}
     done_count = 0
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        futures = {executor.submit(fetch_single_hotel, h, 4, 30, 1.5): h for h in tw_hotels}
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        futures = {executor.submit(fetch_single_hotel, h, 3, 30, 3.0): h for h in tw_hotels}
         for fut in as_completed(futures):
             code, data = fut.result()
             tw_data[code] = data
@@ -179,11 +179,11 @@ def main() -> None:
     failed_hotels = [h for h in tw_hotels if "error" in tw_data.get(h["code"], {})]
     recovered_count = 0
     if failed_hotels:
-        print(f"🔄 第一輪有 {len(failed_hotels)} 家台灣飯店失敗/限流，冷卻 6 秒後啟動單線程慢速補抓 (workers=1)...")
-        time.sleep(6.0)
+        print(f"🔄 第一輪有 {len(failed_hotels)} 家台灣飯店失敗/限流，冷卻 30 秒後啟動單線程慢速補抓 (workers=1)...")
+        time.sleep(30.0)
         with ThreadPoolExecutor(max_workers=1) as executor:
             futures = {
-                executor.submit(fetch_single_hotel, h, 4, 40, 2.5): h
+                executor.submit(fetch_single_hotel, h, 3, 40, 5.0): h
                 for h in failed_hotels
             }
             for fut in as_completed(futures):
