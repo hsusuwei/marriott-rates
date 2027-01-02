@@ -2,9 +2,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import html as html_lib
 import json
 from pathlib import Path
+import random
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -27,29 +29,64 @@ RECORD_PATTERN = re.compile(
 )
 
 
-def get_marriott_hotel_list() -> list[dict]:
-    req = urllib.request.Request(INDEX_URL, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        page_html = resp.read().decode("utf-8", errors="ignore")
+def compute_retry_delay(err: Exception, attempt: int, base_wait: float) -> float:
+    if isinstance(err, urllib.error.HTTPError) and err.code == 429:
+        retry_after = err.headers.get("Retry-After") if err.headers else None
+        if retry_after:
+            try:
+                return min(float(retry_after), 45.0) + random.uniform(0.5, 1.5)
+            except ValueError:
+                pass
+        return min(4.0 * (2**attempt), 35.0) + random.uniform(0.5, 1.5)
+    return base_wait * (attempt + 1) + random.uniform(0.2, 0.8)
 
-    links = re.findall(
-        r"/hotelGroups/Japan/marriott\?hotelcode=([^&\"']+)&(?:amp;)?hotelname=([^\"'>]+)",
-        page_html,
-    )
-    unique = {}
-    for code, raw_name in links:
-        unique[code] = html_lib.unescape(raw_name).strip()
 
-    hotels = [
-        {"code": c, "name": n}
-        for c, n in sorted(unique.items(), key=lambda x: x[1])
-    ]
-    return hotels
+def get_marriott_hotel_list(old_cache: dict | None = None) -> list[dict]:
+    last_err: Exception | None = None
+    for attempt in range(5):
+        try:
+            req = urllib.request.Request(INDEX_URL, headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                page_html = resp.read().decode("utf-8", errors="ignore")
+
+            links = re.findall(
+                r"/hotelGroups/Japan/marriott\?hotelcode=([^&\"']+)&(?:amp;)?hotelname=([^\"'>]+)",
+                page_html,
+            )
+            unique = {}
+            for code, raw_name in links:
+                unique[code] = html_lib.unescape(raw_name).strip()
+
+            if unique:
+                return [
+                    {"code": c, "name": n}
+                    for c, n in sorted(unique.items(), key=lambda x: x[1])
+                ]
+            raise ValueError("Japan index page returned 0 hotel links")
+        except Exception as e:
+            last_err = e
+            if attempt < 4:
+                wait_s = compute_retry_delay(e, attempt, 3.0)
+                print(f"⚠️ 取得日本飯店列表失敗 ({e})，等待 {wait_s:.1f}s 後重試 ({attempt + 1}/4)...")
+                time.sleep(wait_s)
+
+    if old_cache:
+        fallback = [
+            {"code": k, "name": v["name"]}
+            for k, v in old_cache.items()
+            if v.get("country", "JP") == "JP" and v.get("name")
+        ]
+        if fallback:
+            fallback.sort(key=lambda x: x["name"])
+            print(f"⚠️ 列表頁持續失敗 ({last_err})，改沿用舊快取中的 {len(fallback)} 家日本飯店名單繼續更新。")
+            return fallback
+
+    raise RuntimeError(f"無法取得日本飯店列表且無舊快取可用：{last_err}")
 
 
 def fetch_single_hotel(
     hotel: dict,
-    max_attempts: int = 3,
+    max_attempts: int = 4,
     timeout: int = 30,
     backoff_base: float = 1.5,
 ) -> tuple[str, dict]:
@@ -60,6 +97,7 @@ def fetch_single_hotel(
         + urllib.parse.urlencode({"hotelcode": code, "hotelname": name})
     )
     for attempt in range(max_attempts):
+        time.sleep(random.uniform(0.25, 0.6))
         try:
             req = urllib.request.Request(url, headers=HEADERS)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -94,7 +132,7 @@ def fetch_single_hotel(
                     "days": {},
                     "error": str(e),
                 }
-            time.sleep(backoff_base * (attempt + 1))
+            time.sleep(compute_retry_delay(e, attempt, backoff_base))
     return code, {"code": code, "name": name, "country": "JP", "currency": "JPY", "days": {}}
 
 
@@ -108,13 +146,13 @@ def main() -> None:
         except Exception as e:
             print(f"⚠️ 讀取舊快取失敗，將重新建立：{e}")
 
-    hotels = get_marriott_hotel_list()
-    print(f"📋 共找到 {len(hotels)} 家日本萬豪集團飯店，開始穩健平行抓取 (workers=6)...")
+    hotels = get_marriott_hotel_list(old_cache)
+    print(f"📋 共找到 {len(hotels)} 家日本萬豪集團飯店，開始防限流穩健抓取 (workers=3)...")
 
     all_data = {}
     done_count = 0
-    with ThreadPoolExecutor(max_workers=6) as executor:
-        futures = {executor.submit(fetch_single_hotel, h, 3, 30, 1.5): h for h in hotels}
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        futures = {executor.submit(fetch_single_hotel, h, 4, 30, 1.5): h for h in hotels}
         for fut in as_completed(futures):
             code, data = fut.result()
             all_data[code] = data
@@ -128,11 +166,11 @@ def main() -> None:
     failed_hotels = [h for h in hotels if "error" in all_data.get(h["code"], {})]
     recovered_count = 0
     if failed_hotels:
-        print(f"🔄 第一輪有 {len(failed_hotels)} 家日本飯店逾時，等待 2 秒後啟動低併發補抓 (workers=2)...")
-        time.sleep(2.0)
-        with ThreadPoolExecutor(max_workers=2) as executor:
+        print(f"🔄 第一輪有 {len(failed_hotels)} 家日本飯店失敗/限流，冷卻 6 秒後啟動單線程慢速補抓 (workers=1)...")
+        time.sleep(6.0)
+        with ThreadPoolExecutor(max_workers=1) as executor:
             futures = {
-                executor.submit(fetch_single_hotel, h, 3, 40, 2.5): h
+                executor.submit(fetch_single_hotel, h, 4, 40, 2.5): h
                 for h in failed_hotels
             }
             for fut in as_completed(futures):

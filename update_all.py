@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -22,6 +23,9 @@ def main() -> None:
 
     print("🚀 [步驟 1/4] 正在從 USTATZ 抓取全日本 109 家萬豪飯店最新房價資料...")
     subprocess.run([py, str(base_dir / "fetch_marriott_japan.py")], check=True)
+
+    print("\n⏸️ 冷卻 5 秒以避免觸發 USTATZ 頻率限制 (HTTP 429)...")
+    time.sleep(5.0)
 
     print("\n🇹🇼 [步驟 2/4] 正在從 USTATZ 抓取全台灣 26 家萬豪飯店最新房價資料並合併...")
     subprocess.run([py, str(base_dir / "fetch_taiwan_hotels.py")], check=True)
